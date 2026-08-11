@@ -31,7 +31,7 @@ class Socket implements \Application\ISocket
     function __destruct() { $this->close(); }
 
     function __invoke($socket = null, string $class = null) {
-        if (class_exists($class)) return new $class($this->opt, $socket);
+        if (is_string($class) && class_exists($class)) return new $class($this->opt, $socket);
         if ($socket) { $this->socket = $socket; $this->index = (int) $socket; }
         return $this;
     }

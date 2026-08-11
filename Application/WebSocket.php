@@ -17,6 +17,8 @@ class WebSocket extends \Application\Socket
 {
     const SOCKET_BUFFER_SIZE = 8192;
 
+    protected $ssl_mode = false;
+
     /**
      * @function address
      * Получить название локального или удалённого сокета
@@ -214,6 +216,10 @@ class WebSocket extends \Application\Socket
                 // first byte indicates FIN, Pong frame (10001010):
                 $frameHead[0] = 138;
                 break;
+
+            default :
+                // unknown type: fall back to a text frame:
+                $frameHead[0] = 129;
         }
 
         // set mask and payload length (using 1, 3 or 9 bytes)
