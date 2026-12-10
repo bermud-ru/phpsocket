@@ -12,7 +12,6 @@
  */
 namespace Application;
 
-if (version_compare(PHP_VERSION, "5.3.0", '<')) { declare(ticks = 1); }
 
 #[\AllowDynamicProperties]
 abstract class WSServer extends \Application\CLI
@@ -42,6 +41,10 @@ abstract class WSServer extends \Application\CLI
     protected $read = [];
     protected $write = [];
     protected $except = [];
+
+    /** @var int|null pid процесса, открывшего слушающие сокеты */
+    protected $master_pid = null;
+    protected $stopped = false;
 
     abstract public function handshake(\Application\ISocket $s);
     abstract public function open(\Application\ISocket $s, array $opt = []);
@@ -93,23 +96,27 @@ abstract class WSServer extends \Application\CLI
     protected function SSLContext(string $pem_file, array $dn, ?string $pem_passphrase = null)
     {
         if (!file_exists($pem_file)) {
-            $privkey = openssl_pkey_new();
-            $cert = openssl_csr_new($dn, $privkey);
-            $cert = openssl_csr_sign($cert, null, $privkey, 365);
-            $pem = [];
+            $privkey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+            $cert = openssl_csr_new($dn, $privkey, ['digest_alg' => 'sha256']);
+            $cert = openssl_csr_sign($cert, null, $privkey, 365, ['digest_alg' => 'sha256']);
+            $pem = ['', ''];
             openssl_x509_export($cert, $pem[0]);
-            if ($pem_passphrase) openssl_pkey_export($privkey, $pem[1], $pem_passphrase);
-            $pem = implode($pem);
-            file_put_contents($pem_file, $pem);
+            // ключ нужен в PEM всегда; раньше без пароля он не записывался и TLS не поднимался
+            openssl_pkey_export($privkey, $pem[1], $pem_passphrase);
+            file_put_contents($pem_file, implode($pem));
+            @chmod($pem_file, 0600);
         }
     }
 
     public function start($thread)
     {
+        $thread = max(1, intval($thread));
+        $this->master_pid = getmypid();
+        $this->stopped = false;
         try {
             if (file_exists($this->unix_socket)) @unlink($this->unix_socket);
             $this->service = stream_socket_server('unix://' . $this->unix_socket, $errorNumber, $error, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN);
-            if ($this->service) stream_set_blocking($this->service, 0);
+            if ($this->service) { stream_set_blocking($this->service, 0); @chmod($this->unix_socket, 0660); }
             else return $this->stop('unix://' . $this->unix_socket, $errorNumber, $error);
 
 //            $stream_context = stream_context_create(['ssl' => [
@@ -127,27 +134,44 @@ abstract class WSServer extends \Application\CLI
             if (is_resource($this->server)) $this->read[] = $this->server;
             if (is_resource($this->service)) $this->read[] = $this->service;
         } catch (\Exception $e) {
-            printf($e->getMessage()); exit;
+            echo $e->getMessage(), PHP_EOL; exit(1);
         }
 
-        echo "socked server started!" . PHP_EOL;
+        echo "socket server started!" . PHP_EOL;
         echo "Ctrl-C to quit." . PHP_EOL;
 
         return $this->fork($thread, self::FORK_INFINITY);
     }
 
-    public function stop($soket = null, int $errorNumber = 0, string $error = null)
+    public function stop($soket = null, ?int $errorNumber = 0, ?string $error = null)
     {
-        $so = new \Application\Socket();
-        $all  =array_merge($this->read, $this->write, $this->except);
-        foreach ( $all as $client ) { if (is_resource($client)) $so($client)->close(); }
-        if (is_resource($this->server)) stream_socket_shutdown($this->server, STREAM_SHUT_RDWR);
-        if (is_resource($this->service)) {
-            stream_socket_shutdown($this->service, STREAM_SHUT_RDWR);
-            if (file_exists($this->unix_socket)) @unlink($this->unix_socket);
-        }
         if ($error) { echo("ERROR: Socket <{$soket}> " . $error."\n\n"); }
-        echo "thread stoped!" . PHP_EOL;
+        if ($this->stopped) return null;
+        $this->stopped = true;
+
+        // Слушающие сокеты общие для всех форков: shutdown() в дочернем процессе
+        // отключал приём соединений во ВСЕХ процессах. В дочернем — только fclose своей копии.
+        $is_master = $this->master_pid === null || $this->master_pid === getmypid();
+        $listeners = [$this->server, $this->service];
+
+        // Мастер останавливает и воркеров (раньше они оставались работать, а мастер зависал в ожидании потомков)
+        if ($is_master && function_exists('posix_kill')) {
+            foreach (array_keys($this->forks) as $pid) @posix_kill($pid, SIGTERM);
+        }
+
+        $so = new \Application\Socket();
+        foreach (array_merge($this->read, $this->write, $this->except) as $client) {
+            if (is_resource($client) && !in_array($client, $listeners, true)) $so($client)->close();
+        }
+        foreach ($listeners as $l) {
+            if (!is_resource($l)) continue;
+            if ($is_master) @stream_socket_shutdown($l, STREAM_SHUT_RDWR);
+            @fclose($l);
+        }
+        if ($is_master && $this->unix_socket && file_exists($this->unix_socket)) @unlink($this->unix_socket);
+        $this->read = $this->write = $this->except = [];
+        echo "thread stopped!" . PHP_EOL;
+        return null;
     }
 
     public function SIGTSTP()
@@ -162,27 +186,53 @@ abstract class WSServer extends \Application\CLI
         $this->stop();
     }
 
+    // Ctrl-C и `kill` раньше завершали процесс без очистки (оставался unix-сокет)
+    public function SIGINT()
+    {
+        $this->looper = false;
+        $this->stop();
+    }
+
+    public function SIGTERM()
+    {
+        $this->looper = false;
+        $this->stop();
+    }
+
     public function run()
     {
-        if (array_key_exists('start', $this->args)) {
-            $host = array_key_exists('host', $this->args) ? $this->args['host'] : $this->host;
-            $port = array_key_exists('port', $this->args) ? $this->args['port'] : $this->port;
-            $thread = array_key_exists('thread', $this->args) ? $this->args['thread'] : 1;
-            $cmd = "php $this->path/$this->file --host=$host --port=$port --thread=$thread > /dev/null &";
+        $script = "$this->path/$this->file";
+        if (array_key_exists('host', $this->args)) $this->host = $this->args['host'];
+        if (array_key_exists('port', $this->args)) $this->port = intval($this->args['port']);
+        $thread = max(1, intval($this->args['thread'] ?? 1));
+
+        if (array_key_exists('daemon', $this->args)) {
+            // запуск в фоне: тот же скрипт с командой start
+            // (раньше start порождал фоновый процесс БЕЗ команды — он лишь печатал справку)
+            $cmd = 'nohup ' . escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($script)
+                . ' --host=' . escapeshellarg((string)$this->host) . ' --port=' . intval($this->port)
+                . ' --thread=' . $thread . ' start > /dev/null 2>&1 &';
             exec($cmd);
-            if (array_key_exists('host', $this->args)) $this->host = $this->args['host'];
-            if (array_key_exists('port', $this->args)) $this->port = $this->args['port'];
-            if (array_key_exists('thread', $this->args)) $thread = intval($this->args['thread']);
+            echo "started in background" . PHP_EOL;
+        } elseif (array_key_exists('start', $this->args)) {
             $this->start($thread);
         } elseif (array_key_exists('stop', $this->args)) {
-            $cmd = "pkill -HUP -f $this->path/$this->file";
-            exec($cmd);
-            echo "done!" . PHP_EOL;
+            // pkill -f совпадал и с самим процессом «… stop», который получал SIGHUP и умирал
+            $self = getmypid();
+            exec('pgrep -f ' . escapeshellarg($script), $pids);
+            $n = 0;
+            foreach ($pids as $pid) {
+                $pid = intval($pid);
+                if ($pid > 0 && $pid !== $self && function_exists('posix_kill') && posix_kill($pid, SIGHUP)) $n++;
+            }
+            echo "done! ($n processes signalled)" . PHP_EOL;
         } else {
-            echo "for START\n";
-            echo "php $this->path/$this->file --host=<host> --port=<port> --thread=<thread> start\n";
+            echo "for START (foreground)\n";
+            echo "php $script --host=<host> --port=<port> --thread=<thread> start\n";
+            echo "for START (background)\n";
+            echo "php $script --host=<host> --port=<port> --thread=<thread> daemon\n";
             echo "for STOP\n";
-            echo "php $this->path/$this->file stop\n\n";
+            echo "php $script stop\n\n";
         }
         exit;
     }

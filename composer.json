@@ -52,7 +52,13 @@
     "ext-json": "*",
     "ext-pdo": "*",
     "ext-mbstring": "*",
-    "ext-pgsql": "*"
+    "ext-pgsql": "*",
+    "ext-pcntl": "*",
+    "ext-posix": "*"
+  },
+
+  "suggest": {
+    "ext-openssl": "TLS-сертификат WSServer (stream_context ssl)"
   },
 
   "scripts": {

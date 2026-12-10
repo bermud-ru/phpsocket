@@ -14,11 +14,10 @@ return array(
     'basedir' => __DIR__,
     'view' => __DIR__.'/Application/view/',
     '404' => '404.phtml',
-    'route' => function($app, $path)
+    // вызывается как $this->cfg->route($opt) — с одним аргументом (прежняя сигнатура ($app, $path) давала ArgumentCountError)
+    'route' => function(array $opt = [])
     {
-        $result = null;
-
-        return $result;
+        return null;
     },
     'mail'=>['from'=>'andrey@novikov.be']
 );

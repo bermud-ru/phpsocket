@@ -1,46 +1,251 @@
 <?php
 /**
- * WebSoket.php
+ * WebSocket.php
  *
  * @category SPA (Single-page Application) WebSocket Backend
  * @author Андрей Новиков <andrey (at) novikov (dot) be>
  * @data 14/04/2020
  * @status beta
- * @version 0.1.0
- * @revision $Id: WebSoket.php 0001 2020-04-14 15:00:01Z $
+ * @version 0.2.0
+ * @revision $Id: WebSocket.php 0002 2026-12-08 00:00:01Z $
  *
  */
 namespace Application;
 
+/**
+ * WebSocket (RFC 6455) поверх \Application\Socket.
+ *
+ * Объект можно перенацеливать на разные потоки ($ws($stream)->read()),
+ * поэтому состояние (буфер, фрагменты, факт апгрейда) хранится отдельно для каждого потока.
+ *
+ * read(): string — одно целое сообщение; '' — полного сообщения пока нет (пришёл только ping,
+ * часть кадра и т.п.); null — соединение закрыто (получен close-кадр или EOF).
+ * Если в буфере остались ещё сообщения — pending() вернёт true.
+ */
 #[\AllowDynamicProperties]
 class WebSocket extends \Application\Socket
 {
     const SOCKET_BUFFER_SIZE = 8192;
+    const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+    const MAX_HEADER_SIZE = 16384;
+    const MAX_PAYLOAD_SIZE = 16777216; // 16 MB — защита от исчерпания памяти
 
     protected $ssl_mode = false;
+    protected $client_mode = false;
+
+    /** @var array состояние по id потока */
+    protected $state = [];
+
+    public function __construct(array $opt = [], $socket = null)
+    {
+        parent::__construct($opt, $socket);
+        $this->ssl_mode = !empty($opt['ssl_mode']) || !empty($opt['ssl']);
+        // клиент ОБЯЗАН маскировать кадры, сервер — НЕ ДОЛЖЕН (RFC 6455, 5.1)
+        $this->client_mode = !empty($opt['client']);
+    }
 
     /**
      * @function address
      * Получить название локального или удалённого сокета
      *
-     * @param bool $want_peer Если установлено в TRUE, то будет возвращено удалённое название сокета, если установлено
-     * в FALSE, то будет возвращено локальное название.
+     * @param bool $want_peer TRUE — удалённое название сокета, FALSE — локальное.
      * @return string|null
      */
     public function address( bool $want_peer = true ): ?string
     {
-        return is_resource($this->socket) ? stream_socket_get_name($this->socket, $want_peer) : null;
+        if (!is_resource($this->socket)) return null;
+        $name = stream_socket_get_name($this->socket, $want_peer);
+        return $name === false ? null : $name;
     }
 
+    protected function &st(): array
+    {
+        $id = $this->id() ?? 0;
+        if (!isset($this->state[$id])) $this->state[$id] = ['buf' => '', 'frag' => '', 'opcode' => 1, 'upgraded' => $this->client_mode, 'closed' => false];
+        return $this->state[$id];
+    }
+
+    protected function forget(): void
+    {
+        unset($this->state[$this->id() ?? 0]);
+    }
+
+    /**
+     * Соединение уже перешло на протокол WebSocket
+     * @return bool
+     */
+    public function upgraded(): bool
+    {
+        return $this->st()['upgraded'];
+    }
+
+    /**
+     * В буфере есть ещё необработанные данные (следующее сообщение)
+     * @return bool
+     */
+    public function pending(): bool
+    {
+        return $this->st()['buf'] !== '';
+    }
+
+    /**
+     * @return string|null
+     */
     public function read(): ?string
     {
-        return ($data = $this->readBuffer()) ? $this->hybi10Decode($data) : null;
+        $st = &$this->st();
+
+        // Буфер пуст — читаем из сети (иначе сначала разбираем уже полученное)
+        if ($st['buf'] === '') {
+            $data = $this->readBuffer();
+            if ($data === null) { $this->forget(); return null; }
+            $st['buf'] .= $data;
+        }
+
+        // До апгрейда: HTTP-запрос рукопожатия отдаётся как есть
+        if (!$st['upgraded']) {
+            if (!preg_match('/^(GET|HTTP)\s/', $st['buf'])) { $st['upgraded'] = true; }
+            else {
+                $deadline = microtime(true) + 2.0;
+                while (($p = strpos($st['buf'], "\r\n\r\n")) === false && strlen($st['buf']) < self::MAX_HEADER_SIZE && microtime(true) < $deadline) {
+                    if (!$this->waitReadable(0.2)) continue;
+                    $more = $this->readBuffer();
+                    if ($more === null) { $this->forget(); return null; }
+                    $st['buf'] .= $more;
+                }
+                if ($p === false) { $req = $st['buf']; $st['buf'] = ''; return $req; }
+                $req = substr($st['buf'], 0, $p + 4);
+                $st['buf'] = (string) substr($st['buf'], $p + 4);
+                $st['upgraded'] = true;
+                return $req;
+            }
+        }
+
+        return $this->decodeNext($st);
     }
 
+    /**
+     * Ждать готовности потока к чтению
+     * @param float $timeout
+     * @return bool
+     */
+    protected function waitReadable(float $timeout): bool
+    {
+        if (!is_resource($this->socket)) return false;
+        $r = [$this->socket]; $w = null; $e = null;
+        $sec = (int) $timeout; $usec = (int) (($timeout - $sec) * 1e6);
+        return (bool) @stream_select($r, $w, $e, $sec, $usec);
+    }
+
+    /**
+     * Разбор кадров из буфера; возвращает одно сообщение
+     * @param array $st
+     * @return string|null
+     */
+    protected function decodeNext(array &$st): ?string
+    {
+        $deadline = microtime(true) + 5.0;
+        while (true) {
+            $frame = $this->parseFrame($st['buf']);
+            if ($frame === false) {
+                // протокольная ошибка или слишком большой кадр
+                $this->sendClose(1002);
+                $st['closed'] = true;
+                $this->forget();
+                return null;
+            }
+            if ($frame === null) {
+                // кадр пришёл не полностью — дочитываем (с таймаутом)
+                if ($st['buf'] === '' || microtime(true) > $deadline) return '';
+                if (!$this->waitReadable(0.5)) continue;
+                $more = $this->readBuffer();
+                if ($more === null) { $this->forget(); return null; }
+                $st['buf'] .= $more;
+                continue;
+            }
+
+            [$fin, $opcode, $payload] = $frame;
+            switch ($opcode) {
+                case 0x8: // close
+                    if (!$st['closed']) $this->sendClose(strlen($payload) >= 2 ? unpack('n', $payload)[1] : 1000);
+                    $st['closed'] = true;
+                    $this->forget();
+                    return null;
+                case 0x9: // ping -> pong
+                    $this->writeBuffer($this->hybi10Encode($payload, 'pong', $this->client_mode));
+                    break;
+                case 0xA: // pong
+                    break;
+                case 0x0: // continuation
+                case 0x1: // text
+                case 0x2: // binary
+                    if ($opcode !== 0x0) $st['opcode'] = $opcode;
+                    $st['frag'] .= $payload;
+                    if (strlen($st['frag']) > self::MAX_PAYLOAD_SIZE) { $this->sendClose(1009); $this->forget(); return null; }
+                    if ($fin) { $msg = $st['frag']; $st['frag'] = ''; return $msg; }
+                    break;
+                default:
+                    $this->sendClose(1003);
+                    $this->forget();
+                    return null;
+            }
+            if ($st['buf'] === '') return '';
+        }
+    }
+
+    /**
+     * @param string $buf
+     * @return array|null|false [fin, opcode, payload]; null — нужно больше данных; false — ошибка
+     */
+    protected function parseFrame(string &$buf)
+    {
+        $len = strlen($buf);
+        if ($len < 2) return null;
+        $b0 = ord($buf[0]); $b1 = ord($buf[1]);
+        $fin = (bool)($b0 & 0x80);
+        $opcode = $b0 & 0x0F;
+        $masked = (bool)($b1 & 0x80);
+        $plen = $b1 & 0x7F;
+        $offset = 2;
+        if ($plen === 126) {
+            if ($len < 4) return null;
+            $plen = unpack('n', substr($buf, 2, 2))[1];
+            $offset = 4;
+        } elseif ($plen === 127) {
+            if ($len < 10) return null;
+            $plen = unpack('J', substr($buf, 2, 8))[1];
+            $offset = 10;
+            if ($plen < 0) return false;
+        }
+        if ($plen > self::MAX_PAYLOAD_SIZE) return false;
+        $mask = '';
+        if ($masked) {
+            if ($len < $offset + 4) return null;
+            $mask = substr($buf, $offset, 4);
+            $offset += 4;
+        }
+        if ($len < $offset + $plen) return null;
+        $payload = (string) substr($buf, $offset, $plen);
+        $buf = (string) substr($buf, $offset + $plen);
+        if ($masked && $plen) $payload ^= str_repeat($mask, intdiv($plen, 4) + 1);
+        return [$fin, $opcode, substr($payload, 0, $plen)];
+    }
+
+    protected function sendClose(int $code = 1000): void
+    {
+        if (is_resource($this->socket)) @$this->writeBuffer($this->hybi10Encode(pack('n', $code), 'close', $this->client_mode));
+    }
+
+    /**
+     * @param string $string
+     * @param array $opt type: text|binary|close|ping|pong; masked: по умолчанию только в режиме клиента
+     * @return int|null
+     */
     public function write(string $string, array $opt = []): ?int
     {
-        $opt = array_merge(['type' => 'text', 'masked' => true], $opt);
-        return $this->writeBuffer($this->hybi10Encode($string, $opt['type'], $opt['masked']));
+        $opt = array_merge(['type' => 'text', 'masked' => $this->client_mode], $opt);
+        $frame = $this->hybi10Encode($string, $opt['type'], (bool) $opt['masked']);
+        return $frame === null ? null : $this->writeBuffer($frame);
     }
 
     /**
@@ -49,291 +254,162 @@ class WebSocket extends \Application\Socket
      */
     public static function accept(string $key): string
     {
-        return base64_encode(pack('H*', sha1($key . '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')));
+        return base64_encode(sha1(trim($key) . self::GUID, true));
     }
 
     /**
-     * FIX: method originally found in phpws project:
-     * @return false|string|null
+     * Читает доступные данные потока
+     * @return string|null
      */
     public function readBuffer()
     {
-        if (!is_resource($this->socket)) return null;
-
-        if($this->ssl_mode === true)
-        {
-            $buffer = fread( $this->socket, self::SOCKET_BUFFER_SIZE );
-            // extremely strange chrome behavior: first frame with ssl only contains 1 byte?!
-            if (strlen($buffer) === 1)
-            {
-                $buffer .= fread( $this->socket,self::SOCKET_BUFFER_SIZE );
-            }
-            return $buffer;
-        }
-        else
-        {
-            $buffer = '';
-            $buffsize = self::SOCKET_BUFFER_SIZE;
-            $metadata['unread_bytes'] = 0;
-            do
-            {
-                if( feof($this->socket) )
-                {
-                    return null;
-                }
-                $result = fread( $this->socket, $buffsize );
-                if($result === false || feof( $this->socket ))
-                {
-                    return null;
-                }
-                $buffer .= $result;
-                $metadata = stream_get_meta_data( $this->socket );
-                $buffsize = ($metadata['unread_bytes'] > $buffsize) ? $buffsize : $metadata['unread_bytes'];
-            } while($metadata['unread_bytes'] > 0);
-
-            return $buffer;
-        }
+        return $this->readRaw(static::SOCKET_BUFFER_SIZE);
     }
 
     /**
-     * FIX: method originally found in phpws project:
+     * Записывает данные целиком
      * @param string $string
      * @return int|null
      */
     public function writeBuffer(string $string): ?int
     {
-        if (!is_resource($this->socket)) return null;
-
-        for ($written = 0; $written < strlen($string); $written += $fwriten) {
-            $data = substr($string, $written);
-            $fwriten = fwrite($this->socket, $data, strlen($data));
-            if ($fwriten === false) { return $written; }
-        }
-        return $written;
+        return $this->writeRaw($string);
     }
-    
+
     /**
-     * @function hybi10Decode
-     * Sec-WebSocket-Version: 13
-     *       0                   1                   2                   3
-     *    0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-     *    +-+-+-+-+-------+-+-------------+-------------------------------+
-     *    |F|R|R|R| opcode|M| Payload len |    Extended payload length    |
-     *    |I|S|S|S|  (4)  |A|     (7)     |             (16/64)           |
-     *    |N|V|V|V|       |S|             |   (if payload len==126/127)   |
-     *    | |1|2|3|       |K|             |                               |
-     *    +-+-+-+-+-------+-+-------------+ - - - - - - - - - - - - - - - +
-     *    |     Extended payload length continued, if payload len == 127  |
-     *    + - - - - - - - - - - - - - - - +-------------------------------+
-     *    |                               |Masking-key, if MASK set to 1  |
-     *    +-------------------------------+-------------------------------+
-     *    | Masking-key (continued)       |          Payload Data         |
-     *    +-------------------------------- - - - - - - - - - - - - - - - +
-     *    :                     Payload Data continued ...                :
-     *    + - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - +
-     *    |                     Payload Data continued ...                |
-     *    +---------------------------------------------------------------+
+     * Раскодировать одиночный кадр (оставлено для обратной совместимости)
      *
      * @param $data
      * @return string|null
      */
     protected function hybi10Decode($data): ?string
     {
-        $bytes = $data;
-        $dataLength = '';
-        $mask = '';
-        $coded_data = '';
-        $decodedData = '';
-        $secondByte = sprintf('%08b', ord($bytes[1]));
-        $masked = ($secondByte[0]=='1') ? true : false;
-        $dataLength = ($masked===true) ? ord($bytes[1]) & 127 : ord($bytes[1]);
-
-        if ($masked===true)
-        {
-            if ($dataLength===126)
-            {
-                $mask = substr($bytes, 4, 4);
-                $coded_data = substr($bytes, 8);
-            }
-            elseif ($dataLength===127)
-            {
-                $mask = substr($bytes, 10, 4);
-                $coded_data = substr($bytes, 14);
-            }
-            else
-            {
-                $mask = substr($bytes, 2, 4);
-                $coded_data = substr($bytes, 6);
-            }
-            for ($i = 0; $i<strlen($coded_data); $i++)
-                $decodedData .= $coded_data[$i] ^ $mask[$i % 4];
-        }
-        else
-        {
-            if ($dataLength===126)
-                $decodedData = substr($bytes, 4);
-            elseif ($dataLength===127)
-                $decodedData = substr($bytes, 10);
-            else
-                $decodedData = substr($bytes, 2);
-        }
-
-        return $decodedData;
+        $buf = (string) $data;
+        $frame = $this->parseFrame($buf);
+        return is_array($frame) ? $frame[2] : null;
     }
 
     /**
-     * @function hybi10Encode(
+     * @function hybi10Encode
      *
      * @param $payload
      * @param string $type
      * @param bool $masked
-     * @return string
+     * @return string|null
      */
-    protected function hybi10Encode($payload, $type = 'text', $masked = true): ?string
+    protected function hybi10Encode($payload, $type = 'text', $masked = false): ?string
     {
-        $frameHead = [];
-        $frame = '';
-        $payloadLength = strlen($payload);
+        $payload = (string) $payload;
+        $opcodes = ['text' => 0x1, 'binary' => 0x2, 'close' => 0x8, 'ping' => 0x9, 'pong' => 0xA];
+        $b0 = 0x80 | ($opcodes[$type] ?? 0x1);
+        $len = strlen($payload);
+        if (in_array($type, ['close', 'ping', 'pong'], true) && $len > 125) return null; // RFC 6455, 5.5
 
-        switch ($type)
-        {
-            case 'text' :
-                // first byte indicates FIN, Text-Frame (10000001):
-                $frameHead[0] = 129;
-                break;
+        $mbit = $masked ? 0x80 : 0;
+        if ($len > 65535) $head = chr($b0) . chr($mbit | 127) . pack('J', $len);
+        elseif ($len > 125) $head = chr($b0) . chr($mbit | 126) . pack('n', $len);
+        else $head = chr($b0) . chr($mbit | $len);
 
-            case 'close' :
-                // first byte indicates FIN, Close Frame(10001000):
-                $frameHead[0] = 136;
-                break;
-
-            case 'ping' :
-                // first byte indicates FIN, Ping frame (10001001):
-                $frameHead[0] = 137;
-                break;
-
-            case 'pong' :
-                // first byte indicates FIN, Pong frame (10001010):
-                $frameHead[0] = 138;
-                break;
-
-            default :
-                // unknown type: fall back to a text frame:
-                $frameHead[0] = 129;
+        if ($masked) {
+            $mask = random_bytes(4);
+            if ($len) $payload = $payload ^ substr(str_repeat($mask, intdiv($len, 4) + 1), 0, $len);
+            return $head . $mask . $payload;
         }
-
-        // set mask and payload length (using 1, 3 or 9 bytes)
-        if ($payloadLength>65535)
-        {
-            $payloadLengthBin = str_split(sprintf('%064b', $payloadLength), 8);
-            $frameHead[1] = ($masked===true) ? 255 : 127;
-            for ($i = 0; $i<8; $i++)
-                $frameHead[$i + 2] = bindec($payloadLengthBin[$i]);
-
-            // most significant bit MUST be 0 (close connection if frame too big)
-            if ($frameHead[2]>127)
-            {
-//                $this->close(1004);
-                return null;
-            }
-        }
-        elseif ($payloadLength>125)
-        {
-            $payloadLengthBin = str_split(sprintf('%016b', $payloadLength), 8);
-            $frameHead[1] = ($masked===true) ? 254 : 126;
-            $frameHead[2] = bindec($payloadLengthBin[0]);
-            $frameHead[3] = bindec($payloadLengthBin[1]);
-        }
-        else
-            $frameHead[1] = ($masked===true) ? $payloadLength + 128 : $payloadLength;
-
-        // convert frame-head to string:
-        foreach (array_keys($frameHead) as $i)
-            $frameHead[$i] = chr($frameHead[$i]);
-
-        if ($masked===true)
-        {
-            // generate a random mask:
-            $mask = [];
-            for ($i = 0; $i<4; $i++)
-                $mask[$i] = chr(rand(0, 255));
-
-            $frameHead = array_merge($frameHead, $mask);
-        }
-        $frame = implode('', $frameHead);
-        // append payload to frame:
-        for ($i = 0; $i<$payloadLength; $i++)
-            $frame .= ($masked===true) ? $payload[$i] ^ $mask[$i % 4] : $payload[$i];
-
-        return $frame;
-    }
-
-    /**
-     * @function generateRandomString
-     * Helper
-     *
-     * @param int $length
-     * @param bool $addSpaces
-     * @param bool $addNumbers
-     * @return false|string
-     */
-    protected static function generateRandomString($length = 10, $addSpaces = true, $addNumbers = true)
-    {
-        $characters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!"§$%&/()=[]{}';
-        $useChars = array();
-        // select some random chars:
-        for($i = 0; $i < $length; $i++)
-        {
-            $useChars[] = $characters[mt_rand(0, strlen($characters)-1)];
-        }
-        // add spaces and numbers:
-        if($addSpaces === true)
-        {
-            array_push($useChars, ' ', ' ', ' ', ' ', ' ', ' ');
-        }
-        if($addNumbers === true)
-        {
-            array_push($useChars, rand(0,9), rand(0,9), rand(0,9));
-        }
-        shuffle($useChars);
-        $randomString = trim(implode('', $useChars));
-        $randomString = substr($randomString, 0, $length);
-        return $randomString;
+        return $head . $payload;
     }
 
     /**
      * @function handshake
+     * Проверка WebSocket-сервера (клиентское рукопожатие)
      *
      * @param $host
      * @param $port
      * @param $path
-     * @param bool $origin
+     * @param bool|string $origin
      * @return bool
      */
     public static function handshake($host, $port, $path, $origin = false)
     {
-        $key = base64_encode(self::generateRandomString(16, false, true));
-        $header = "GET " . $path . " HTTP/1.1\r\n";
-        $header.= "Host: ".$host.":".$port."\r\n";
-        $header.= "Upgrade: websocket\r\n";
-        $header.= "Connection: Upgrade\r\n";
-        $header.= "Sec-WebSocket-Key: " . $key . "\r\n";
-        if($origin !== false)
-        {
-            $header.= "Sec-WebSocket-Origin: " . $origin . "\r\n";
+        $ws = self::connect($host, (int) $port, (string) $path, $origin);
+        if (!$ws) return false;
+        $ws->sendClose(1000);
+        $ws->close();
+        return true;
+    }
+
+    /**
+     * Подключение к WebSocket-серверу в режиме клиента
+     *
+     * @param string $host
+     * @param int $port
+     * @param string $path
+     * @param bool|string $origin
+     * @param float $timeout
+     * @return static|null
+     */
+    public static function connect(string $host, int $port, string $path = '/', $origin = false, float $timeout = 2.0): ?self
+    {
+        $socket = @stream_socket_client("tcp://$host:$port", $errno, $errstr, $timeout);
+        if (!$socket) return null;
+        stream_set_timeout($socket, (int) ceil($timeout));
+
+        // Sec-WebSocket-Key — base64 от 16 случайных байт (RFC 6455, 4.1)
+        $key = base64_encode(random_bytes(16));
+        $header = "GET " . ($path === '' ? '/' : $path) . " HTTP/1.1\r\n"
+            . "Host: $host:$port\r\n"
+            . "Upgrade: websocket\r\n"
+            . "Connection: Upgrade\r\n"
+            . "Sec-WebSocket-Key: $key\r\n"
+            . ($origin !== false ? "Origin: $origin\r\n" : '')
+            . "Sec-WebSocket-Version: 13\r\n"
+            . "\r\n"; // пустая строка — конец заголовков (раньше отсутствовала, сервер ждал бесконечно)
+
+        $ws = new static(['client' => true], $socket);
+        $ws->writeRaw($header);
+
+        $response = '';
+        while (strpos($response, "\r\n\r\n") === false && strlen($response) < self::MAX_HEADER_SIZE) {
+            $chunk = fread($socket, 1);
+            if ($chunk === false || $chunk === '') break;
+            $response .= $chunk;
         }
-        $header.= "Sec-WebSocket-Version: 13\r\n";
+        if (!preg_match('#^HTTP/1\.1 101#', $response) || !preg_match('#^Sec-WebSocket-Accept:\s*(\S+)#mi', $response, $m) || $m[1] !== self::accept($key)) {
+            fclose($socket);
+            return null;
+        }
+        return $ws;
+    }
 
-        $Socket = fsockopen($host, $port, $errno, $errstr, 2);
-        fwrite($Socket, $header);
-        $response = fread($Socket, 1500);
-        fclose($Socket);
+    /**
+     * Ответ сервера на рукопожатие (HTTP 101).
+     *
+     * @param string $request HTTP-запрос клиента
+     * @param array $headers дополнительные заголовки ответа
+     * @return array|null заголовки запроса (+ ip, port) или null, если запрос не WebSocket
+     */
+    public function acceptHandshake(string $request, array $headers = []): ?array
+    {
+        $info = [];
+        foreach (preg_split('/\r\n/', $request) as $line) {
+            if (strpos($line, ':') !== false) {
+                [$k, $v] = explode(':', $line, 2);
+                $info[trim($k)] = trim($v);
+            }
+        }
+        $lower = array_change_key_case($info, CASE_LOWER);
+        if (empty($lower['sec-websocket-key']) || stripos($lower['upgrade'] ?? '', 'websocket') === false) return null;
 
-        preg_match('#Sec-WebSocket-Accept:\s(.*)$#mU', $response, $matches);
-        $keyAccept = trim($matches[1]);
-        $expectedResonse = self::accept($key);
+        $response = "HTTP/1.1 101 Switching Protocols\r\n"
+            . "Upgrade: websocket\r\n"
+            . "Connection: Upgrade\r\n"
+            . "Sec-WebSocket-Accept: " . self::accept($lower['sec-websocket-key']) . "\r\n";
+        foreach ($headers as $k => $v) $response .= "$k: $v\r\n";
+        $this->writeRaw($response . "\r\n");
 
-        return ($keyAccept === $expectedResonse) ? true : false;
+        $address = $this->address() ?? '';
+        $pos = strrpos($address, ':');
+        $info['ip'] = $pos === false ? $address : substr($address, 0, $pos);
+        $info['port'] = $pos === false ? '' : substr($address, $pos + 1);
+        return $info;
     }
 }
-

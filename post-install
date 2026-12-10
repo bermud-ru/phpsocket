@@ -16,9 +16,9 @@ export vendor=vendor/bermud-ru/phproll
 export serverRoot=$(pwd)
 export PROJECT=${PWD##*/}
 dm="$PROJECT.server"
-export DOMAIN=$(jq -r '.install.domain // "$dm"' ./composer.json)
+export DOMAIN=$(jq -r --arg dm "$dm" '.install.domain // $dm' ./composer.json)
 export local=$(hostname --all-ip-addresses | awk '{print $1}')
-export ADDRESS=$(jq -r '.install.address // "$local"' ./composer.json)
+export ADDRESS=$(jq -r --arg local "$local" '.install.address // $local' ./composer.json)
 export SSL_path=$(pwd)/etc/pki
 ##########################################################################################
 printf "Post-install scripting ...\n\n"
@@ -69,7 +69,7 @@ server {
 }
 EOF
 
-export SELinux=$(sestatus)
+export SELinux=$(sestatus 2>/dev/null | grep -i 'enabled')
 export NGINX=$(which nginx)
 if [ ! -z "$NGINX" ]; then
 printf "NGINX configs context resotre\n"
