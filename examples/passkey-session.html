@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>PHPSocket — passkey session</title>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/twitter-bootstrap/5.3.3/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body class="bg-light">
+    <main class="container py-5">
+        <div class="card mx-auto" style="max-width: 34rem">
+            <div class="card-body p-4">
+                <h1 class="h4">Passkey session over WebSocket</h1>
+                <p class="text-muted">
+                    WebSocket открывается только после успешного входа через PHPRest.
+                    Сервер проверяет текущую Xcode cookie и origin; passkey challenge
+                    и подпись через WebSocket не передаются.
+                </p>
+                <button id="connect" class="btn btn-primary" type="button">Подключить защищённую сессию</button>
+                <div id="status" class="alert alert-secondary mt-3 mb-0" role="status" aria-live="polite">
+                    Ожидание подключения…
+                </div>
+            </div>
+        </div>
+    </main>
+    <script>
+    (function () {
+        var status = document.getElementById('status');
+        var socket;
+
+        function setStatus(message, state) {
+            status.className = 'alert mt-3 mb-0 ' + (state === 'success' ? 'alert-success' : state === 'error' ? 'alert-danger' : 'alert-info');
+            status.textContent = message;
+        }
+
+        document.getElementById('connect').addEventListener('click', function () {
+            if (location.protocol !== 'https:' && location.hostname !== 'localhost') {
+                setStatus('Откройте пример с origin dashboard-web через HTTPS (или localhost).', 'error');
+                return;
+            }
+            if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+
+            var scheme = location.protocol === 'https:' ? 'wss://' : 'ws://';
+            socket = new WebSocket(scheme + location.hostname + ':8000/app');
+            setStatus('Проверяем существующую dashboard-сессию…', 'info');
+
+            socket.addEventListener('open', function () {
+                setStatus('WebSocket подключён; ожидаем подтверждение сессии…', 'info');
+            });
+            socket.addEventListener('message', function (event) {
+                try {
+                    var message = JSON.parse(event.data);
+                    if (message.event === 'passkey.session.ready') {
+                        setStatus('Сессия подтверждена сервером. WebSocket готов для событий приложения.', 'success');
+                    }
+                } catch (error) {
+                    setStatus('Сервер прислал неверное сообщение.', 'error');
+                }
+            });
+            socket.addEventListener('error', function () {
+                setStatus('Не удалось подключиться. Проверьте авторизацию и конфигурацию WebSocket-сервера.', 'error');
+            });
+            socket.addEventListener('close', function () {
+                if (status.classList.contains('alert-success')) {
+                    setStatus('WebSocket-соединение закрыто.', 'info');
+                }
+            });
+        });
+    })();
+    </script>
+</body>
+</html>

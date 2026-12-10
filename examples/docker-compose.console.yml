@@ -1,0 +1,31 @@
+services:
+  web:
+    image: python:3.12-slim
+    container_name: phpsocket-console-web-demo
+    working_dir: /workspace
+    command: ["python", "-m", "http.server", "8080", "--bind", "0.0.0.0"]
+    volumes:
+      - ../../jsroll-master/examples:/workspace/examples:ro
+      - ../../jsroll-master/build:/workspace/build:ro
+    ports:
+      - "127.0.0.1:8081:8080"
+
+  websocket:
+    image: dashboard-web-chat-demo:local
+    container_name: phpsocket-console-ws-demo
+    working_dir: /srv/app
+    command:
+      - php
+      - /srv/app/examples/ConsoleDemoServer.php
+      - --host=0.0.0.0
+      - --port=18004
+      - --thread=1
+      - start
+    environment:
+      APP_URL: http://localhost:8081
+      DASHBOARD_APP_DIR: /srv/app
+      PHPRoll_DIR: /srv/app/vendor/bermud-ru/phproll
+    volumes:
+      - .:/srv/app/examples:ro
+    ports:
+      - "127.0.0.1:18004:18004"
