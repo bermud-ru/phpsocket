@@ -25,3 +25,21 @@
 ## Прочее
 - `config.php`: сигнатура `route` (ArgumentCountError); `post-install`/`post-update`: переменные в `jq`, `sestatus`; `composer.json`: `ext-pcntl`, `ext-posix`.
 - `tests/run.py` проверяет локальную рассылку и межворкерную изоляцию обычного сервера, а также глобальную рассылку через `FORK_EXCHANGE` и Unix service socket в `examples/fork_exchange_server.php`; дополнительно проверяются handshake, ping/pong, фрагментация и кадры размером 70 КБ.
+
+## Раунд 4 (проверка производительности примеров)
+
+- `WebSocket::read()`: пустое чтение до апгрейда больше не помечает соединение «уже апгрейженным» (срывало рукопожатие, если запрос пришёл позже `accept()`).
+- `WebSocket::pollHandshake()`: неблокирующее дочитывание HTTP-запроса рукопожатия.
+- Новый трейт `HandshakeQueue`: очередь рукопожатий вместо чтения сразу после `accept()` (устраняет и отказ легитимным клиентам, и slowloris).
+  Подключён в `ChatServer`, `ChartStreamServer`, `ConsoleDemoServer`, `PasskeySessionServer`, `ForkExchangeServer` и `dashboard-web/Application/cli/srv.php`.
+- `WSServer`: параметр `backlog` (по умолчанию 1024) в контексте слушающего сокета.
+- `PasskeySessionServer`: токен сессии проверяется как UUID до обращения к БД (ошибка PostgreSQL 22021 останавливала воркер); ошибки БД отклоняют клиента, а не воркер;
+  подготовленный запрос создаётся один раз; учитывается срок сессии `SESSION_TTL_HOURS`.
+- Тесты: `tests/examples_handshake_test.py`; нагрузка: `bench/examples.load.py`.
+
+## Раунд 5 (общая электронная таблица)
+
+- Новый пример `examples/SpreadsheetServer.php` + `examples/spreadsheet.html` (+ `examples/spreadsheet/`): совместная работа с одной таблицей по WebSocket,
+  формулы вычисляются на сервере, версии ячеек и конфликты, вставка/удаление строк и столбцов с переписыванием формул, присутствие участников, сохранение в файл.
+- Тесты: `tests/spreadsheet_model_test.php`, `tests/spreadsheet_ws_test.py`, `tests/spreadsheet_ui_test.js` (jsdom); подключены в `tests/run.py`.
+- Производительность: `bench/spreadsheet.micro.php`, `bench/spreadsheet.load.py`.

@@ -60,7 +60,9 @@ abstract class WSServer extends \Application\CLI
         if (array_key_exists('port', $params)) $this->port = $params['port'];
         if (array_key_exists('unix_socket', $params)) $this->unix_socket = $params['unix_socket'];
 
-        $this->context = stream_context_create();
+        // Очередь listen(): по умолчанию в PHP 32 — при всплеске подключений лишние SYN теряются, клиент ждёт ретрансмит (≈1 с).
+        // Параметр 'backlog' (по умолчанию 1024); ядро всё равно ограничит значением net.core.somaxconn.
+        $this->context = stream_context_create(['socket' => ['backlog' => max(1, (int) ($params['backlog'] ?? 1024))]]);
         if (array_key_exists('pem', $params) && file_exists($params['pem'])) {
             $this->ssl_mode = true;
             stream_context_set_option($this->context, 'ssl', 'local_cert', $params['pem']);

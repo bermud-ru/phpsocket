@@ -32,7 +32,10 @@ spl_autoload_register(static function (string $class) use ($projectRoot, $phprol
 
 final class PasskeySessionServer extends \Application\WSServer
 {
+    use \Application\HandshakeQueue;
+
     private ?\PDO $db = null;
+    private ?\PDOStatement $authQuery = null;
     private string $appOrigin;
     private array $clients = [];
     private array $userIds = [];
@@ -97,11 +100,24 @@ final class PasskeySessionServer extends \Application\WSServer
             return false;
         }
 
-        $query = $this->database()->prepare(
-            'SELECT u.user_id FROM public.users u JOIN public.acl a USING (user_id) WHERE u.hash = :hash AND u.is_active = 1 AND u.is_delete = 0 LIMIT 1'
-        );
-        $query->execute(['hash' => $token]);
-        $userId = $query->fetchColumn();
+        try {
+            // Подготовленный запрос создаётся один раз на воркер: каждый prepare() — отдельный обмен с БД (и deallocate при уничтожении),
+            // то есть 3 обращения вместо одного на каждое рукопожатие.
+            // срок сессии (last_login) — как в config.php приложения: SESSION_TTL_HOURS, по умолчанию 24 ч
+            $this->authQuery ??= $this->database()->prepare(
+                'SELECT u.user_id FROM public.users u JOIN public.acl a USING (user_id) WHERE u.hash = :hash AND u.is_active = 1 AND u.is_delete = 0
+                 AND u.last_login > now() - make_interval(hours => :ttl) LIMIT 1'
+            );
+            $this->authQuery->execute(['hash' => $token, 'ttl' => max(1, (int) (getenv('SESSION_TTL_HOURS') ?: 24))]);
+            $userId = $this->authQuery->fetchColumn();
+            $this->authQuery->closeCursor();
+        } catch (\PDOException $error) {
+            // ошибка БД при проверке одного клиента не должна останавливать воркер и рвать чужие сессии
+            error_log('Passkey session handshake DB error: ' . $error->getMessage());
+            $this->db = null;      // переподключимся при следующем рукопожатии
+            $this->authQuery = null;
+            return false;
+        }
         if ($userId === false) {
             return false;
         }
@@ -159,9 +175,14 @@ final class PasskeySessionServer extends \Application\WSServer
             $this->database();
             while ($this->looper) {
                 $read = array_values($this->read);
+                foreach ($this->handshakeStreams() as $pending) {
+                    $read[] = $pending;
+                }
                 $write = null;
                 $except = null;
-                if (!@stream_select($read, $write, $except, null)) {
+                // с ожидающими рукопожатиями нужен таймаут: иначе не сработает их крайний срок
+                $ready = @stream_select($read, $write, $except, $this->hasPendingHandshakes() ? 1 : null);
+                if ($ready === false) {
                     if (!$this->looper) {
                         break;
                     }
@@ -172,23 +193,16 @@ final class PasskeySessionServer extends \Application\WSServer
                 }
 
                 if (in_array($this->server, $read, true)) {
-                    $client = @stream_socket_accept($this->server, 0);
-                    if (is_resource($client)) {
-                        stream_set_blocking($client, false);
-                        $socket = new \Application\WebSocket([], $client);
-                        if ($this->handshake($socket)) {
-                            $id = $socket->id();
-                            $this->read[] = $client;
-                            $this->clients[$id] = $socket;
-                            $this->open($socket);
-                        } else {
-                            $socket->close();
-                        }
-                    }
+                    $this->acceptQueued($this->server);
                     $position = array_search($this->server, $read, true);
                     if ($position !== false) {
                         unset($read[$position]);
                     }
+                }
+                foreach ($this->advanceHandshakes($read) as $socket) {
+                    $this->read[] = $socket->socket;
+                    $this->clients[$socket->id()] = $socket;
+                    $this->open($socket);
                 }
 
                 foreach ($read as $client) {
@@ -295,7 +309,10 @@ final class PasskeySessionServer extends \Application\WSServer
                 continue;
             }
             $value = base64_decode($pair[1], true);
-            return $value === false || $value === '' ? null : $value;
+            // Токен сессии — UUID. Всё остальное отбрасываем до обращения к БД: произвольные байты (не UTF-8) из cookie
+            // раньше доходили до PostgreSQL, тот отвечал ошибкой 22021, исключение выходило из job() и воркер останавливался
+            // вместе со всеми открытыми сессиями — от одного неаутентифицированного запроса.
+            return $value !== false && preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', $value) ? $value : null;
         }
 
         return null;

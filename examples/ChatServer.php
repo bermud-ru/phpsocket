@@ -33,6 +33,8 @@ spl_autoload_register(static function (string $class) use ($projectRoot, $dashbo
 
 final class ChatServer extends \Application\WSServer
 {
+    use \Application\HandshakeQueue;
+
     private string $appOrigin;
     private array $clients = [];
     private array $nicknames = [];
@@ -187,6 +189,10 @@ final class ChatServer extends \Application\WSServer
                         $read[] = $client->socket;
                     }
                 }
+                // соединения, ожидающие рукопожатия, наблюдаем наравне с остальными (без блокирующего чтения после accept)
+                foreach ($this->handshakeStreams() as $pending) {
+                    $read[] = $pending;
+                }
 
                 $write = null;
                 $except = null;
@@ -201,20 +207,14 @@ final class ChatServer extends \Application\WSServer
                 }
 
                 if (in_array($this->server, $read, true)) {
-                    $client = @stream_socket_accept($this->server, 0);
-                    if (is_resource($client)) {
-                        stream_set_blocking($client, false);
-                        $socket = new \Application\WebSocket([], $client);
-                        if ($this->handshake($socket)) {
-                            $this->open($socket);
-                        } else {
-                            $socket->close();
-                        }
-                    }
+                    $this->acceptQueued($this->server);
                     $position = array_search($this->server, $read, true);
                     if ($position !== false) {
                         unset($read[$position]);
                     }
+                }
+                foreach ($this->advanceHandshakes($read) as $socket) {
+                    $this->open($socket);
                 }
 
                 foreach ($read as $client) {

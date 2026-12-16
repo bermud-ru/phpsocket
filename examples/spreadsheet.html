@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>phpsocket — общая электронная таблица</title>
+<!--
+  Клиент примера SpreadsheetServer (examples/SpreadsheetServer.php). Интерфейс повторяет пример jsroll examples/grid
+  (панель инструментов, строка формул, добавление/удаление строк и столбцов, отмена, экспорт), но таблица — общая:
+  изменения всех участников приходят по WebSocket, а формулы вычисляет СЕРВЕР.
+
+  Почему не grid() из jsroll: он считает формулы через eval() в браузере и вставляет результат как innerHTML. Для таблицы, ячейки
+  которой пишут другие люди, это выполнение чужого кода у каждого участника. Здесь вся удалённая информация попадает в DOM только
+  через textContent, а jsroll используется для ui.el()/.ui.on(), exportToCSV() и exportHTML2Excel().
+
+  Запуск:  php examples/SpreadsheetServer.php --host=127.0.0.1 --port=18005 --thread=1 start
+           php -S localhost:8080      (из каталога, где лежат phpsocket-master и jsroll-master)
+           http://localhost:8080/phpsocket-master/examples/spreadsheet.html[?name=Анна][&ws=ws://localhost:18005/sheet]
+-->
+<script type="text/javascript" src="../../jsroll-master/build/jsroll.min.js" charset="UTF-8"></script>
+<style>
+    :root { --line: #dfe3e8; --head: #eef1f4; --accent: #2563eb; --bad: #b42318; --muted: #667085; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #1d2939; background: #fff; }
+    header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid var(--line); padding: .5rem 1rem; }
+    h1 { font-size: 1.05rem; margin: 0 1rem 0 0; display: inline-block; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .4rem; }
+    button { font: inherit; padding: .25rem .65rem; border: 1px solid #c7ccd4; background: #fff; border-radius: 6px; cursor: pointer; }
+    button:hover:not(:disabled) { background: #f2f4f7; }
+    button:disabled { opacity: .45; cursor: default; }
+    input { font: inherit; padding: .25rem .5rem; border: 1px solid #c7ccd4; border-radius: 6px; }
+    #name { width: 9em; }
+    #badge { display: inline-block; padding: .1rem .55rem; border-radius: 999px; font-size: .8rem; background: #eee; color: #555; }
+    #badge.on { background: #d1fadf; color: #05603a; }
+    #badge.off { background: #fee4e2; color: var(--bad); }
+    #badge.wait { background: #fef0c7; color: #93370d; }
+    #users { display: inline-flex; gap: .3rem; flex-wrap: wrap; }
+    .user { display: inline-flex; align-items: center; gap: .3rem; padding: .05rem .5rem; border-radius: 999px; background: #f2f4f7; font-size: .85rem; }
+    .user i { width: .7em; height: .7em; border-radius: 50%; display: inline-block; background: var(--c); }
+    .user.me { outline: 1px solid var(--c); }
+    #addr { width: 4.5em; text-align: center; font-weight: 600; background: var(--head); }
+    #fx { flex: 1; min-width: 12em; font-family: ui-monospace, Menlo, Consolas, monospace; }
+    .muted { color: var(--muted); font-size: .85rem; }
+    #sheet-wrapper { overflow: auto; max-width: 100%; max-height: calc(100vh - 11.5rem); margin: .75rem 1rem; }
+    table.sheet { border-collapse: collapse; user-select: none; }
+    table.sheet th, table.sheet td { border: 1px solid var(--line); min-width: 6.5em; height: 2em; padding: .2rem .5rem; white-space: nowrap; text-align: left; }
+    table.sheet thead th { background: var(--head); text-align: center; font-weight: 600; position: sticky; top: 0; z-index: 2; }
+    table.sheet thead th.corner { background: #fff; border: none; }
+    table.sheet td.rn { background: var(--head); text-align: center; font-weight: 600; min-width: 2.5em; position: sticky; left: 0; z-index: 1; }
+    table.sheet td.cell { position: relative; outline: none; cursor: cell; max-width: 22em; overflow: hidden; text-overflow: ellipsis; }
+    td.cell.num { text-align: right; }
+    td.cell.formula { color: #1849a9; }
+    td.cell.err { color: var(--bad); font-weight: 600; }
+    td.cell.pending { opacity: .55; }
+    td.cell.sel { outline: 2px solid var(--accent); outline-offset: -2px; background: #f5f9ff; }
+    td.cell.editing { user-select: text; background: #fff; overflow: visible; text-overflow: clip; }
+    td.cell.stale { background: #fffaeb; }
+    td.cell[data-peer] { box-shadow: inset 0 0 0 2px var(--peer); }
+    td.cell[data-peer]::after { content: attr(data-peer); position: absolute; right: 0; top: -1.15em; z-index: 3; font-size: .7rem; line-height: 1.15em;
+        padding: 0 .35em; color: #fff; background: var(--peer); border-radius: 3px 3px 0 0; white-space: nowrap; pointer-events: none; }
+    td.cell.peer-edit { background: color-mix(in srgb, var(--peer) 10%, white); }
+    #status { min-height: 2.4em; padding: .3rem 1rem; }
+    #status .msg { display: inline-flex; gap: .5rem; align-items: center; padding: .2rem .6rem; border-radius: 6px; background: #fef0c7; }
+    #status .msg.bad { background: #fee4e2; }
+</style>
+</head>
+<body>
+<header>
+    <h1>Общая таблица</h1>
+    <span id="badge" class="wait">подключение…</span>
+    <label class="muted">Имя <input id="name" maxlength="24" /></label>
+    <span id="users" aria-label="участники"></span>
+    <span class="muted" id="meta"></span>
+    <div class="row" id="toolbar">
+        <button data-act="insertRow" title="Вставить строку над выделенной">+ строка</button>
+        <button data-act="deleteRow" title="Удалить строку выделенной ячейки">− строка</button>
+        <button data-act="insertCol" title="Вставить столбец слева от выделенного">+ столбец</button>
+        <button data-act="deleteCol" title="Удалить столбец выделенной ячейки">− столбец</button>
+        <button data-act="undo" title="Отменить мою последнюю правку (Ctrl+Z)">↶ Отменить</button>
+        <button data-act="csv">CSV</button>
+        <button data-act="xls">Excel</button>
+    </div>
+    <div class="row">
+        <input id="addr" readonly aria-label="адрес" />
+        <input id="fx" placeholder="значение или формула: =SUM(B2:D2), =REF('B2')+REF('B3')" aria-label="строка формул" autocomplete="off" />
+    </div>
+</header>
+<div id="status" role="status" aria-live="polite"></div>
+<div id="sheet-wrapper"><table id="sheet" class="sheet"><thead></thead><tbody></tbody></table></div>
+
+<script>
+var SheetApp = (function () {
+    'use strict';
+
+    // ---------------------------------------------------------------- адреса (те же правила, что на сервере: Formula.php)
+    function colName(n) { var s = ''; while (n > 0) { var r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); } return s; }
+    function colIndex(s) { var n = 0; for (var i = 0; i < s.length; i++) n = n * 26 + (s.charCodeAt(i) - 64); return n; }
+    function parseAddr(a) { var m = /^([A-Z]{1,2})([1-9][0-9]{0,3})$/.exec(a); return m ? [colIndex(m[1]), parseInt(m[2], 10)] : null; }
+    function addr(c, r) { return colName(c) + r; }
+    /** Сдвиг точки при вставке/удалении (зеркало Sheet::struct); null — ячейка удалена */
+    function shiftPoint(op, at, c, r) {
+        var isRow = op === 'insertRow' || op === 'deleteRow', ins = op.charAt(0) === 'i', v = isRow ? r : c;
+        if (ins) { if (v >= at) v++; } else { if (v === at) return null; if (v > at) v--; }
+        return isRow ? [c, v] : [v, r];
+    }
+    var NUM = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+    // ---------------------------------------------------------------- состояние
+    var m = { rows: 0, cols: 0, rev: 0, cells: {}, users: {}, me: null, limits: { maxRows: 500, maxCols: 52, maxRaw: 1000 } };
+    var net = { ws: null, url: null, name: '', open: false, retry: 0, timer: null, wantResync: false, opSeq: 1, pending: {}, pendingCells: {}, queue: {}, lastValue: {}, rtts: [], pingAt: 0, pingTimer: null };
+    var ui_ = { table: null, tbody: null, thead: null, td: {}, sel: null, edit: null, undo: [], lastBy: {}, peerMarks: [], status: null };
+    var onEvent = null;                                    // для тестов: журнал входящих сообщений
+
+    // ---------------------------------------------------------------- вспомогательное
+    function $(id) { return document.getElementById(id); }
+    function cellOf(a) { return m.cells[a] || null; }
+    function setBadge(kind, text) { var b = $('badge'); b.className = kind; b.textContent = text; }
+    function send(obj) { if (net.ws && net.open) { net.ws.send(JSON.stringify(obj)); return true; } return false; }
+    function nameOf(id) { var u = m.users[id]; return u ? u.name : 'другой участник'; }
+    function say(text, opts) {
+        opts = opts || {};
+        var box = ui_.status; box.textContent = '';
+        if (!text) return;
+        var el = document.createElement('span'); el.className = 'msg' + (opts.bad ? ' bad' : '');
+        var t = document.createElement('span'); t.textContent = text; el.appendChild(t);
+        (opts.actions || []).forEach(function (a) {
+            var b = document.createElement('button'); b.textContent = a.label;
+            b.addEventListener('click', function () { box.textContent = ''; if (a.run) a.run(); });
+            el.appendChild(b);
+        });
+        box.appendChild(el);
+        if (!opts.actions && !opts.keep) setTimeout(function () { if (box.firstChild === el) box.textContent = ''; }, 6000);
+    }
+
+    // ---------------------------------------------------------------- отрисовка
+    function build() {
+        var thead = ui_.thead, tbody = ui_.tbody;
+        thead.textContent = ''; tbody.textContent = ''; ui_.td = {};
+        var hr = document.createElement('tr'), corner = document.createElement('th'); corner.className = 'corner'; hr.appendChild(corner);
+        for (var c = 1; c <= m.cols; c++) { var th = document.createElement('th'); th.textContent = colName(c); hr.appendChild(th); }
+        thead.appendChild(hr);
+        var frag = document.createDocumentFragment();
+        for (var r = 1; r <= m.rows; r++) {
+            var tr = document.createElement('tr'), rn = document.createElement('td'); rn.className = 'rn'; rn.textContent = r; tr.appendChild(rn);
+            for (var c2 = 1; c2 <= m.cols; c2++) {
+                var td = document.createElement('td'), a = addr(c2, r);
+                td.className = 'cell'; td.setAttribute('data-a', a); td.tabIndex = -1;
+                ui_.td[a] = td; tr.appendChild(td); paint(a);
+            }
+            frag.appendChild(tr);
+        }
+        tbody.appendChild(frag);
+        paintSelection(); paintPresence();
+    }
+
+    /** Показ ячейки из модели. Всё удалённое — только через textContent/setAttribute. */
+    function paint(a) {
+        var td = ui_.td[a]; if (!td) return;
+        if (ui_.edit && ui_.edit.addr === a) return;                       // не затираем текст, который человек сейчас набирает
+        var c = cellOf(a), raw = c ? c.raw : '', v = c ? c.v : '';
+        var isF = raw.length > 1 && raw.charAt(0) === '=';
+        td.textContent = v;
+        var cls = 'cell';
+        if (isF) cls += ' formula';
+        if (isF && v.charAt(0) === '#') cls += ' err';
+        if (v !== '' && NUM.test(v)) cls += ' num';
+        if (net.pendingCells && net.pendingCells[a]) cls += ' pending';
+        if (ui_.sel === a) cls += ' sel';
+        td.className = cls;
+        if (isF) td.setAttribute('title', raw); else td.removeAttribute('title');
+    }
+
+    function paintSelection() {
+        for (var a in ui_.td) if (ui_.td[a].classList.contains('sel') && a !== ui_.sel) ui_.td[a].classList.remove('sel');
+        var td = ui_.sel && ui_.td[ui_.sel];
+        if (td) td.classList.add('sel');
+        $('addr').value = ui_.sel || '';
+        if (document.activeElement !== $('fx')) $('fx').value = ui_.sel && cellOf(ui_.sel) ? cellOf(ui_.sel).raw : '';
+    }
+
+    function paintPresence() {
+        ui_.peerMarks.forEach(function (td) { td.removeAttribute('data-peer'); td.style.removeProperty('--peer'); td.classList.remove('peer-edit'); });
+        ui_.peerMarks = [];
+        Object.keys(m.users).forEach(function (id) {
+            var u = m.users[id];
+            if (!m.me || +id === m.me.id || !u.cell || !ui_.td[u.cell]) return;
+            var td = ui_.td[u.cell];
+            td.setAttribute('data-peer', u.name); td.style.setProperty('--peer', u.color);
+            if (u.editing) td.classList.add('peer-edit');
+            ui_.peerMarks.push(td);
+        });
+    }
+
+    function paintUsers() {
+        var box = $('users'); box.textContent = '';
+        Object.keys(m.users).forEach(function (id) {
+            var u = m.users[id], el = document.createElement('span'), dot = document.createElement('i'), t = document.createElement('span');
+            el.className = 'user' + (m.me && +id === m.me.id ? ' me' : ''); el.style.setProperty('--c', u.color);
+            t.textContent = u.name + (m.me && +id === m.me.id ? ' (вы)' : '');
+            el.appendChild(dot); el.appendChild(t); box.appendChild(el);
+        });
+        $('meta').textContent = 'ред. ' + m.rev + ' · ' + m.rows + '×' + m.cols + (net.rtts.length ? ' · ' + Math.round(net.rtts.reduce(function (s, x) { return s + x; }, 0) / net.rtts.length) + ' мс' : '');
+    }
+
+    // ---------------------------------------------------------------- выделение и редактирование
+    function select(a, noFocus) {
+        if (!ui_.td[a]) return;
+        if (ui_.edit && ui_.edit.addr !== a) commit();
+        ui_.sel = a; paintSelection();
+        if (!noFocus && ui_.td[a].focus) ui_.td[a].focus({ preventScroll: false });
+        send({ type: 'select', cell: a, editing: !!ui_.edit });
+    }
+
+    function move(dc, dr) {
+        var p = parseAddr(ui_.sel || 'A1'); if (!p) return;
+        var c = Math.min(m.cols, Math.max(1, p[0] + dc)), r = Math.min(m.rows, Math.max(1, p[1] + dr));
+        select(addr(c, r));
+    }
+
+    function startEdit(a, text) {
+        if (!ui_.td[a] || ui_.edit) return;
+        var c = cellOf(a), td = ui_.td[a];
+        ui_.edit = { addr: a, base: c ? c.ver : 0, raw: c ? c.raw : '' };
+        td.classList.add('editing'); td.classList.remove('stale');
+        td.contentEditable = 'true';
+        td.textContent = text !== undefined ? text : ui_.edit.raw;
+        td.focus();
+        var sel = window.getSelection && window.getSelection();
+        if (sel && sel.selectAllChildren) { sel.selectAllChildren(td); sel.collapseToEnd(); }
+        send({ type: 'select', cell: a, editing: true });
+    }
+
+    function endEdit() {
+        var e = ui_.edit; if (!e) return null;
+        var td = ui_.td[e.addr];
+        td.contentEditable = 'false'; td.classList.remove('editing');
+        ui_.edit = null;
+        return { edit: e, text: td.textContent.replace(/[\r\n]+/g, ' ') };
+    }
+
+    function commit() {
+        var done = endEdit(); if (!done) return;
+        var e = done.edit;
+        if (done.text === e.raw) { paint(e.addr); send({ type: 'select', cell: e.addr, editing: false }); return; }
+        submit(e.addr, done.text, e.base, false);
+        send({ type: 'select', cell: e.addr, editing: false });
+    }
+
+    function cancel() {
+        var done = endEdit(); if (!done) return;
+        paint(done.edit.addr);
+        send({ type: 'select', cell: done.edit.addr, editing: false });
+    }
+
+    /**
+     * Отправка правки на сервер. Локально значение показывается сразу, окончательное — по ответу сервера.
+     * Правки ОДНОЙ ячейки идут строго по очереди: следующая уходит после подтверждения предыдущей, иначе вторая правка
+     * поедет со старой версией и получит конфликт с самим автором.
+     */
+    function submit(a, value, base, force) {
+        var prev = cellOf(a), waiting = net.pendingCells[a] > 0;
+        var prevRaw = waiting && net.lastValue[a] !== undefined ? net.lastValue[a] : (prev ? prev.raw : '');
+        net.lastValue[a] = value;
+        if (ui_.td[a]) { ui_.td[a].textContent = value; ui_.td[a].classList.add('pending'); }
+        if (!force) { ui_.undo.push({ addr: a, prevRaw: prevRaw }); if (ui_.undo.length > 50) ui_.undo.shift(); }
+        net.pendingCells[a] = (net.pendingCells[a] || 0) + 1;
+        if (waiting) { (net.queue[a] = net.queue[a] || []).push({ value: value, force: !!force }); return 'queued'; }
+        return transmit(a, value, base, force);
+    }
+
+    function transmit(a, value, base, force) {
+        var id = net.opSeq++;
+        net.pending[id] = { addr: a, value: value, t: performance.now() };
+        if (!send({ type: 'edit', id: id, cell: a, value: value, base: base, seen: m.rev, force: !!force })) {
+            dropAll(); say('Нет соединения: правка не отправлена.', { bad: true }); return null;
+        }
+        return id;
+    }
+
+    /** Нет связи: ожидающие правки отбрасываются, ячейки показывают данные из модели (после переподключения придёт снимок) */
+    function dropAll() {
+        var cells = Object.keys(net.pendingCells);
+        net.pending = {}; net.pendingCells = {}; net.queue = {}; net.lastValue = {};
+        cells.forEach(paint);
+    }
+
+    /** Ответ сервера на операцию получен: снять «в пути» и отправить следующую правку этой ячейки (если есть) */
+    function settle(id) {
+        var p = net.pending[id]; if (!p) return null;
+        delete net.pending[id];
+        var a = p.addr;
+        if (net.pendingCells[a] && --net.pendingCells[a] <= 0) { delete net.pendingCells[a]; delete net.lastValue[a]; }
+        var next = net.queue[a] && net.queue[a].shift();
+        if (net.queue[a] && !net.queue[a].length) delete net.queue[a];
+        if (next) { var c = cellOf(a); transmit(a, next.value, c ? c.ver : 0, next.force); }
+        return p;
+    }
+
+    function undo() {
+        var u = ui_.undo.pop(); if (!u) { say('Нечего отменять.'); return; }
+        var c = cellOf(u.addr);
+        submit(u.addr, u.prevRaw, c ? c.ver : 0, false);
+        ui_.undo.pop();                                                   // сама отмена в стек не попадает
+    }
+
+    function structure(op) {
+        var p = parseAddr(ui_.sel || 'A1') || [1, 1], isRow = op.slice(-3) === 'Row', at = isRow ? p[1] : p[0];
+        if (op === 'insertRow' && !ui_.sel) at = m.rows + 1;
+        if (op === 'insertCol' && !ui_.sel) at = m.cols + 1;
+        var id = net.opSeq++;
+        if (!send({ type: 'struct', id: id, op: op, at: at, seen: m.rev })) say('Нет соединения.', { bad: true });
+    }
+
+    // ---------------------------------------------------------------- применение сообщений сервера
+    function applyChanges(list, by) {
+        (list || []).forEach(function (ch) {
+            var a = ch[0], raw = ch[1], v = ch[2], ver = ch[3];
+            if (raw === '') delete m.cells[a]; else m.cells[a] = { raw: raw, v: v, ver: ver };
+            if (by != null) ui_.lastBy[a] = by;
+            if (ui_.edit && ui_.edit.addr === a) {                         // удалённая правка той ячейки, которую я сейчас набираю
+                if (ver !== ui_.edit.base) { ui_.td[a].classList.add('stale'); say('Ячейку ' + a + ' только что изменил(а) ' + nameOf(by) + ' — при сохранении потребуется подтверждение.', { keep: true }); }
+            } else paint(a);
+        });
+        if (ui_.sel && list && list.some(function (c) { return c[0] === ui_.sel; })) paintSelection();
+    }
+
+    function resync() { if (!net.wantResync) { net.wantResync = true; send({ type: 'resync' }); } }
+
+    function nextRev(msg) {                                                // сообщения применяются строго по порядку rev
+        if (net.wantResync) return false;
+        if (msg.rev !== m.rev + 1) { resync(); return false; }
+        m.rev = msg.rev; return true;
+    }
+
+    function handle(msg) {
+        if (onEvent) onEvent(msg);
+        switch (msg.type) {
+            case 'ready':
+                send({ type: 'hello', name: net.name }); break;
+            case 'snapshot':
+                net.wantResync = false;
+                m.rows = msg.rows; m.cols = msg.cols; m.rev = msg.rev; m.me = msg.you; m.limits = msg.limits || m.limits;
+                m.cells = {}; Object.keys(msg.cells).forEach(function (a) { var c = msg.cells[a]; m.cells[a] = { raw: c[0], v: c[1], ver: c[2] }; });
+                m.users = {}; msg.users.forEach(function (u) { m.users[u.id] = u; });
+                net.pending = {}; net.pendingCells = {}; net.queue = {}; net.lastValue = {}; ui_.edit = null; ui_.undo = [];
+                if (!ui_.sel || !ui_.td[ui_.sel]) ui_.sel = 'A1';
+                build(); paintUsers(); setBadge('on', 'онлайн'); say('');
+                break;
+            case 'cells':
+                if (!nextRev(msg)) break;
+                applyChanges(msg.changes, msg.by);
+                if (m.me && msg.by === m.me.id && msg.id != null) {
+                    var p = settle(msg.id);
+                    if (p) { net.rtts.push(performance.now() - p.t); if (net.rtts.length > 20) net.rtts.shift(); paint(p.addr); }
+                }
+                paintUsers();
+                break;
+            case 'struct':
+                if (!nextRev(msg)) break;
+                applyStruct(msg);
+                break;
+            case 'ack':
+                var a2 = settle(msg.id); if (a2) paint(a2.addr);
+                break;
+            case 'conflict':
+                onConflict(msg); break;
+            case 'error':
+                if (msg.id != null) { var pe = settle(msg.id); if (pe) paint(pe.addr); }
+                say(msg.text || msg.code, { bad: true });
+                break;
+            case 'presence':
+                if (m.users[msg.id]) { m.users[msg.id].cell = msg.cell; m.users[msg.id].editing = msg.editing; paintPresence(); }
+                break;
+            case 'join':
+                m.users[msg.user.id] = msg.user; paintUsers(); say(msg.user.name + ' присоединился(ась).'); break;
+            case 'leave':
+                var gone = m.users[msg.id]; delete m.users[msg.id]; paintPresence(); paintUsers();
+                if (gone) say(gone.name + ' вышел(ла).');
+                break;
+            case 'pong':
+                if (net.pingAt) { net.rtts.push(performance.now() - net.pingAt); if (net.rtts.length > 20) net.rtts.shift(); net.pingAt = 0; paintUsers(); }
+                break;
+        }
+    }
+
+    function applyStruct(msg) {
+        var op = msg.op, at = msg.at, moved = {};
+        Object.keys(m.cells).forEach(function (a) {
+            var p = parseAddr(a), np = p && shiftPoint(op, at, p[0], p[1]);
+            if (np) moved[addr(np[0], np[1])] = m.cells[a];
+        });
+        m.cells = moved;
+        if (op === 'insertRow') m.rows++; else if (op === 'deleteRow') m.rows--; else if (op === 'insertCol') m.cols++; else m.cols--;
+        Object.keys(m.users).forEach(function (id) {                         // чужие курсоры едут вместе с таблицей
+            var u = m.users[id], p = u.cell && parseAddr(u.cell), np = p && shiftPoint(op, at, p[0], p[1]);
+            u.cell = np ? addr(np[0], np[1]) : null;
+        });
+        if (ui_.sel) {
+            var sp = parseAddr(ui_.sel), ns = sp && shiftPoint(op, at, sp[0], sp[1]);
+            ui_.sel = ns ? addr(Math.min(ns[0], m.cols), Math.min(ns[1], m.rows)) : addr(Math.min(sp[0], m.cols), Math.min(sp[1], m.rows));
+        }
+        net.pending = {}; net.pendingCells = {}; net.queue = {}; net.lastValue = {}; ui_.edit = null; ui_.undo = [];
+        ui_.lastBy = {};
+        applyChangesRaw(msg.changes);
+        build(); paintUsers();
+        say(nameOf(msg.by) + ': ' + ({ insertRow: 'вставлена строка', deleteRow: 'удалена строка', insertCol: 'вставлен столбец', deleteCol: 'удалён столбец' })[op] + ' ' + (op.slice(-3) === 'Row' ? at : colName(at)) + '.');
+    }
+
+    function applyChangesRaw(list) {
+        (list || []).forEach(function (ch) { if (ch[1] === '') delete m.cells[ch[0]]; else m.cells[ch[0]] = { raw: ch[1], v: ch[2], ver: ch[3] }; });
+    }
+
+    function onConflict(msg) {
+        var p = msg.id != null ? settle(msg.id) : null;
+        if (msg.cell) { var c = msg.cell; if (c[1] === '') delete m.cells[c[0]]; else m.cells[c[0]] = { raw: c[1], v: c[2], ver: c[3] }; paint(c[0]); }
+        if (!p) { say(msg.text || 'Конфликт правок.', { bad: true }); return; }
+        if (msg.code === 'stale') { say('Структура таблицы изменилась — повторите ввод в ячейке ' + p.addr + '.', { bad: true }); return; }
+        var cur = msg.cell ? msg.cell[1] : '', who = nameOf(ui_.lastBy[p.addr]);
+        say('Ячейку ' + p.addr + ' уже изменил(а) ' + who + ': «' + cur + '». Ваше значение: «' + p.value + '».', {
+            bad: true,
+            actions: [
+                { label: 'Перезаписать моим', run: function () { submit(p.addr, p.value, 0, true); } },
+                { label: 'Оставить чужое' }
+            ]
+        });
+    }
+
+    // ---------------------------------------------------------------- соединение
+    function connect(url, name) {
+        net.url = url; net.name = name;
+        if (net.ws) { try { net.ws.onclose = null; net.ws.close(); } catch (e) { /* уже закрыт */ } }
+        setBadge('wait', net.retry ? 'переподключение…' : 'подключение…');
+        var ws = net.ws = new WebSocket(url);
+        ws.onopen = function () { net.open = true; net.retry = 0; };
+        ws.onmessage = function (ev) { var msg; try { msg = JSON.parse(ev.data); } catch (e) { return; } handle(msg); };
+        ws.onclose = function () {
+            net.open = false; setBadge('off', 'нет связи'); dropAll();
+            clearTimeout(net.timer);
+            net.timer = setTimeout(function () { net.retry++; connect(net.url, net.name); }, Math.min(5000, 500 * Math.pow(2, net.retry)));
+        };
+        ws.onerror = function () { /* onclose выставит состояние и запустит повтор */ };
+        clearInterval(net.pingTimer);
+        net.pingTimer = setInterval(function () { if (net.open) { net.pingAt = performance.now(); send({ type: 'ping', t: Date.now() }); } }, 5000);
+        // страховка: операция, на которую сервер не ответил за 10 с (потерянное сообщение), не должна навсегда блокировать ячейку
+        clearInterval(net.watchdog);
+        net.watchdog = setInterval(function () {
+            var now = performance.now(), stuck = Object.keys(net.pending).some(function (id) { return now - net.pending[id].t > 10000; });
+            if (stuck) { dropAll(); say('Сервер не ответил на правку — состояние синхронизируется заново.', { bad: true }); resync(); }
+        }, 2000);
+    }
+
+    // ---------------------------------------------------------------- события интерфейса
+    function bind() {
+        var table = ui_.table;
+        table.addEventListener('mousedown', function (e) {
+            var td = e.target.closest && e.target.closest('td.cell'); if (!td) return;
+            if (ui_.edit && ui_.edit.addr === td.getAttribute('data-a')) return;       // клик внутри редактируемой ячейки
+            select(td.getAttribute('data-a'));
+        });
+        table.addEventListener('dblclick', function (e) { var td = e.target.closest && e.target.closest('td.cell'); if (td) startEdit(td.getAttribute('data-a')); });
+        table.addEventListener('keydown', function (e) {
+            var td = e.target.closest && e.target.closest('td.cell'); if (!td) return;
+            var a = td.getAttribute('data-a'), k = e.key;
+            if (ui_.edit) {
+                if (k === 'Enter') { e.preventDefault(); commit(); move(0, 1); }
+                else if (k === 'Tab') { e.preventDefault(); commit(); move(e.shiftKey ? -1 : 1, 0); }
+                else if (k === 'Escape') { e.preventDefault(); cancel(); ui_.td[a].focus(); }
+                return;
+            }
+            if (e.ctrlKey || e.metaKey) { if (k === 'z' || k === 'Z' || k === 'я') { e.preventDefault(); undo(); } return; }
+            if (k === 'ArrowDown') { e.preventDefault(); move(0, 1); }
+            else if (k === 'ArrowUp') { e.preventDefault(); move(0, -1); }
+            else if (k === 'ArrowLeft') { e.preventDefault(); move(-1, 0); }
+            else if (k === 'ArrowRight' || k === 'Tab') { e.preventDefault(); move(e.shiftKey && k === 'Tab' ? -1 : 1, 0); }
+            else if (k === 'Enter' || k === 'F2') { e.preventDefault(); startEdit(a); }
+            else if (k === 'Delete' || k === 'Backspace') { e.preventDefault(); var c = cellOf(a); if (c) submit(a, '', c.ver, false); }
+            else if (k.length === 1 && !e.altKey) { e.preventDefault(); startEdit(a, k); }                // набор текста «поверх» ячейки
+        });
+        table.addEventListener('focusout', function (e) {
+            if (ui_.edit && e.target.getAttribute && e.target.getAttribute('data-a') === ui_.edit.addr && !table.contains(e.relatedTarget)) commit();
+        });
+        var fx = $('fx');
+        fx.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter' && ui_.sel) {
+                e.preventDefault();
+                var c = cellOf(ui_.sel);
+                if (fx.value !== (c ? c.raw : '')) submit(ui_.sel, fx.value, c ? c.ver : 0, false);
+                ui_.td[ui_.sel].focus();
+            } else if (e.key === 'Escape') { fx.value = cellOf(ui_.sel) ? cellOf(ui_.sel).raw : ''; ui_.td[ui_.sel].focus(); }
+        });
+        var nm = $('name');
+        nm.addEventListener('change', function () { net.name = nm.value.trim() || net.name; try { localStorage.setItem('sheet-name', net.name); } catch (e) { /* ignore */ } send({ type: 'hello', name: net.name }); });
+
+        // панель инструментов — через jsroll (ui.els().ui.on), как в примере grid
+        ui.els('#toolbar [data-act]').ui.on('click', function () {
+            var act = this.getAttribute('data-act');
+            if (act === 'undo') undo();
+            else if (act === 'csv') exportToCSV('таблица.csv', table);
+            else if (act === 'xls') exportHTML2Excel(table, 'таблица.xls', 'Лист1');
+            else structure(act);
+        });
+    }
+
+    function init() {
+        ui_.table = ui.el('#sheet'); ui_.table.rowNumber = true;               // подсказка exportToCSV(): колонку с номерами строк не выгружать
+        ui_.thead = ui_.table.querySelector('thead'); ui_.tbody = ui_.table.querySelector('tbody');
+        ui_.status = $('status');
+        bind();
+        var q = new URLSearchParams(location.search), stored = '';
+        try { stored = localStorage.getItem('sheet-name') || ''; } catch (e) { /* ignore */ }
+        var name = (q.get('name') || stored || 'Гость ' + Math.floor(100 + Math.random() * 900)).slice(0, 24);
+        $('name').value = name;
+        var url = q.get('ws') || ((location.protocol === 'https:' ? 'wss://' : 'ws://') + (location.hostname || 'localhost') + ':18005/sheet');
+        return { url: url, name: name };
+    }
+
+    return {
+        init: init, connect: connect,
+        // --- интерфейс для тестов и отладки
+        model: function () { return m; }, cellEl: function (a) { return ui_.td[a]; }, selected: function () { return ui_.sel; },
+        editing: function () { return ui_.edit; }, pending: function () { return net.pending; }, rtts: function () { return net.rtts; },
+        select: select, startEdit: startEdit, commit: commit, cancel: cancel, undo: undo, structure: structure, submit: submit, resync: resync,
+        /** выделить ячейку, набрать значение и подтвердить (как пользователь с клавиатуры) */
+        type: function (a, text) { select(a, true); startEdit(a, text); commit(); },
+        onEvent: function (fn) { onEvent = fn; },
+        disconnect: function () { if (net.ws) net.ws.close(); },          // обрыв связи (клиент переподключится сам)
+        inject: function (msg) { handle(msg); }                           // применить «пришедшее» сообщение (проверка пропуска rev)
+    };
+}());
+
+if (!window.__SHEET_NO_AUTOSTART) {
+    var __cfg = SheetApp.init();
+    SheetApp.connect(__cfg.url, __cfg.name);
+}
+</script>
+</body>
+</html>

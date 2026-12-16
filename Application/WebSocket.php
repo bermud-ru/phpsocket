@@ -80,6 +80,28 @@ class WebSocket extends \Application\Socket
     }
 
     /**
+     * Неблокирующе дочитывает HTTP-запрос рукопожатия (до пустой строки) и сообщает, можно ли звать handshake().
+     * Не ждёт данных (в отличие от read(), который до 2 с дожидается конца заголовков), поэтому годится для цикла,
+     * обслуживающего много соединений: медленный или молчащий клиент не задерживает остальных.
+     *
+     * @return string 'ready' — запрос получен целиком (read() вернёт его без ожидания);
+     *                'incomplete' — ждём остальное; 'closed' — клиент закрыл соединение;
+     *                'invalid' — не HTTP GET или заголовки больше MAX_HEADER_SIZE
+     */
+    public function pollHandshake(): string
+    {
+        $st = &$this->st();
+        if ($st['upgraded']) return 'ready';
+        $data = $this->readBuffer();
+        if ($data === null) { $this->forget(); return 'closed'; }
+        $st['buf'] .= $data;
+        if (strpos($st['buf'], "\r\n\r\n") !== false) return preg_match('/^GET\s/', $st['buf']) ? 'ready' : 'invalid';
+        if (strlen($st['buf']) >= self::MAX_HEADER_SIZE) return 'invalid';
+        if ($st['buf'] !== '' && !preg_match('/^G(E(T(\s.*)?)?)?$/s', substr($st['buf'], 0, 4))) return 'invalid';
+        return 'incomplete';
+    }
+
+    /**
      * В буфере есть ещё необработанные данные (следующее сообщение)
      * @return bool
      */
@@ -100,6 +122,9 @@ class WebSocket extends \Application\Socket
             $data = $this->readBuffer();
             if ($data === null) { $this->forget(); return null; }
             $st['buf'] .= $data;
+            // Данных ещё нет. Раньше пустой буфер до апгрейда проходил проверку «не GET» и соединение объявлялось
+            // уже перешедшим на WebSocket: если HTTP-запрос приходил на доли миллисекунды позже accept(), рукопожатие срывалось.
+            if ($st['buf'] === '') return '';
         }
 
         // До апгрейда: HTTP-запрос рукопожатия отдаётся как есть

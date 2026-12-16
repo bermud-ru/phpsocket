@@ -32,6 +32,8 @@ spl_autoload_register(static function (string $class) use ($projectRoot, $phprol
 
 class ForkExchangeServer extends \Application\WSServer
 {
+    use \Application\HandshakeQueue;
+
     private const MAX_RECORD_SIZE = 23000000;
 
     private array $clients = [];
@@ -156,10 +158,14 @@ class ForkExchangeServer extends \Application\WSServer
             while ($this->looper) {
                 $read = $this->read;
                 $read[] = $io;
+                foreach ($this->handshakeStreams() as $pending) {
+                    $read[] = $pending;
+                }
                 $write = $this->write;
                 $except = $this->except;
 
-                if (!stream_select($read, $write, $except, null)) {
+                // с ожидающими рукопожатиями нужен таймаут: иначе не сработает их крайний срок
+                if (stream_select($read, $write, $except, $this->hasPendingHandshakes() ? 1 : null) === false) {
                     return $this->stop();
                 }
                 if (!$this->looper || !is_resource($this->server)) {
@@ -174,8 +180,11 @@ class ForkExchangeServer extends \Application\WSServer
                     }
                 }
                 if (in_array($this->server, $read, true)) {
-                    $this->acceptWebSocket();
+                    $this->acceptQueued($this->server);
                     $this->removeReadyListener($this->server, $read);
+                }
+                foreach ($this->advanceHandshakes($read) as $socket) {
+                    $this->registerClient($socket);
                 }
                 if (in_array($this->service, $read, true)) {
                     $this->acceptServiceClient();
@@ -228,21 +237,10 @@ class ForkExchangeServer extends \Application\WSServer
         return \Application\CLI::FORK_EMPTY;
     }
 
-    private function acceptWebSocket(): void
+    private function registerClient(\Application\WebSocket $socket): void
     {
-        $client = @stream_socket_accept($this->server, 0);
-        if (!is_resource($client)) {
-            return;
-        }
-
-        $socket = new \Application\WebSocket([], $client);
-        if (!$this->handshake($socket)) {
-            fclose($client);
-            return;
-        }
-
-        $this->read[] = $client;
-        $this->clients[(int) $client] = $socket;
+        $this->read[] = $socket->socket;
+        $this->clients[(int) $socket->socket] = $socket;
         $this->open($socket, ['masked' => false]);
     }
 

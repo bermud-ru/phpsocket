@@ -127,7 +127,7 @@ def main():
     )
     if result:
         return result
-    return run_case(
+    result = run_case(
         php,
         workers=2,
         server_script=ROOT / "tests" / "ws_exchange_server.php",
@@ -137,6 +137,24 @@ def main():
         ),
         exchange=True,
     )
+    if result:
+        return result
+    # рукопожатие серверных примеров (examples/): позднее/частичное/молчащее соединение, всплеск, мусор
+    result = subprocess.call([sys.executable, str(ROOT / "tests" / "examples_handshake_test.py")])
+    if result:
+        return result
+    # общая таблица: модель (формулы, пересчёт, конфликты, структура), протокол WebSocket и — при наличии node и jsdom — интерфейс
+    result = subprocess.call([php, str(ROOT / "tests" / "spreadsheet_model_test.php")])
+    if result:
+        return result
+    result = subprocess.call([sys.executable, str(ROOT / "tests" / "spreadsheet_ws_test.py")])
+    if result:
+        return result
+    node = shutil.which("node")
+    if node and subprocess.call([node, "-e", "require('jsdom')"], stderr=subprocess.DEVNULL) == 0:
+        return subprocess.call([node, "--test", str(ROOT / "tests" / "spreadsheet_ui_test.js")])
+    print("spreadsheet_ui_test.js пропущен: нужны node и пакет jsdom (npm i jsdom; либо NODE_PATH=...)")
+    return 0
 
 
 if __name__ == "__main__":

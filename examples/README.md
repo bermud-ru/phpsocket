@@ -48,3 +48,15 @@ the foreground server with Ctrl-C.
 
 Run `python3 tests/run.py` to check local-only broadcasts in the regular server
 and cross-worker plus Unix-service broadcasts in this example.
+
+
+## Проверка
+
+`python3 tests/examples_handshake_test.py` — устойчивость рукопожатия всех серверов; `bench/examples.load.py` — производительность (см. `bench/README.md`).
+
+
+## Общая электронная таблица
+
+`SpreadsheetServer.php` + `spreadsheet.html` — несколько человек одновременно правят одну таблицу (формулы на сервере, версии ячеек и
+конфликты, вставка/удаление строк и столбцов, курсоры участников, сохранение в файл). Подробно: [spreadsheet/README.md](spreadsheet/README.md).
+Порт по умолчанию 18005, путь `/sheet`.
